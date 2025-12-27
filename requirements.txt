@@ -1,0 +1,11 @@
+﻿Django==4.2.0
+djangorestframework==3.14.0
+django-cors-headers==4.0.0
+psycopg2-binary==2.9.6
+python-dotenv==1.0.0
+celery==5.3.0
+redis==4.5.5
+channels==4.0.0
+channels-redis==4.1.0
+twilio==8.6.0
+requests==2.31.0
