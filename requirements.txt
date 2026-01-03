@@ -7,5 +7,5 @@ celery==5.3.0
 redis==4.5.5
 channels==4.0.0
 channels-redis==4.1.0
-twilio==8.6.0
+twilio==9.8.8
 requests==2.31.0

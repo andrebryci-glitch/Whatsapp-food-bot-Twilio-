@@ -12,7 +12,7 @@ def handle_admin_command(admin, message):
         return get_admin_menu()
     
     elif command == '/add' and len(parts) >= 3:
-        return add_menu_item(parts)
+        return add_menu_item(parts, admin)
     
     elif command == '/remove' and len(parts) >= 2:
         return remove_menu_item(parts[1])
@@ -50,26 +50,73 @@ def get_admin_menu():
     
     return menu_text
 
-def add_menu_item(parts):
-    """Add new menu item"""
+def add_menu_item(parts, admin):
+    """Add new menu item - supports multiple items"""
     try:
-        # Format: /add Pizza 15.99
-        name = ' '.join(parts[1:-1])
-        price = float(parts[-1])
+        # If only 3 parts, use old logic (single item)
+        if len(parts) == 3:
+            # Format: /add Pizza 1500
+            name = parts[1]
+            price = float(parts[2])
+            
+            item = MenuItem.objects.create(
+                name=name,
+                price=price,
+                is_available=True
+            )
+            
+            return f"✅ Added: {item.name} - ₦{price:,} (ID: {item.id})"
         
-        item = MenuItem.objects.create(
-            name=name,
-            price=price,
-            is_available=True
-        )
+        # Multiple items: /add Pizza 2500 Burger 1800 Fries 800
+        elif len(parts) >= 3 and len(parts) % 2 == 1:  # Odd number (command + pairs)
+            results = []
+            
+            # Process in pairs starting from index 1
+            for i in range(1, len(parts), 2):
+                if i + 1 >= len(parts):
+                    break
+                    
+                item_name = parts[i]
+                price_str = parts[i + 1]
+                
+                try:
+                    price = float(price_str)
+                    
+                    item, created = MenuItem.objects.get_or_create(
+                        name=item_name,
+                        defaults={'price': price, 'is_available': True}
+                    )
+                    
+                    if not created:
+                        item.price = price
+                        item.save()
+                    
+                    action = "Added" if created else "Updated"
+                    results.append(f"✅ {action}: {item_name} - ₦{price:,}")
+                    
+                except ValueError:
+                    # If price not a number, combine with previous name
+                    if i > 1:
+                        # This is part of previous item name (e.g., "Yam & Sauce")
+                        parts[i-1] = parts[i-1] + " " + parts[i]
+                        # Skip processing this as separate
+                        continue
+                    else:
+                        results.append(f"❌ '{price_str}' is not a valid price")
+            
+            if not results:
+                return "❌ No items added. Format: /add Name Price [Name Price ...]"
+            
+            return "\n".join(results)
         
-        return f"✅ Added: {item.name} - ₦{price:,} (ID: {item.id})"
+        else:
+            return "❌ Format: /add Name Price\nOr: /add Name1 Price1 Name2 Price2 ..."
     
     except ValueError:
-        return "❌ Error: Price must be a number. Format: /addmenu [name] [price]"
+        return "❌ Error: Price must be a number."
     except Exception as e:
         return f"❌ Error: {str(e)}"
-
+    
 def remove_menu_item(item_id):
     """Remove menu item by ID"""
     try:

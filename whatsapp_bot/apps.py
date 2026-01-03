@@ -1,5 +1,6 @@
-﻿from django.apps import AppConfig
+from django.apps import AppConfig
+
 
 class WhatsappBotConfig(AppConfig):
-    default_auto_field = "django.db.models.BigAutoField"
-    name = "whatsapp_bot"
+    default_auto_field = 'django.db.models.BigAutoField'
+    name = 'whatsapp_bot'

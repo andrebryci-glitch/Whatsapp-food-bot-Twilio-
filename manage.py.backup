@@ -1,0 +1,308 @@
+# whatsapp_bot/meta_webhook.py
+import json
+import requests
+from django.http import HttpResponse
+from django.views.decorators.csrf import csrf_exempt
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+META_ACCESS_TOKEN = os.getenv("META_ACCESS_TOKEN")
+META_PHONE_NUMBER_ID = os.getenv("META_PHONE_NUMBER_ID")
+
+print(f"🔑 Meta Token Loaded: {bool(META_ACCESS_TOKEN)}")
+
+def send_whatsapp_message(to_number, message_text):
+    """Send WhatsApp message via Meta Cloud API"""
+    url = f"https://graph.facebook.com/v18.0/{META_PHONE_NUMBER_ID}/messages"
+    
+    headers = {
+        'Authorization': f'Bearer {META_ACCESS_TOKEN}',
+        'Content-Type': 'application/json'
+    }
+    
+    data = {
+        "messaging_product": "whatsapp",
+        "to": to_number,
+        "type": "text", 
+        "text": {"body": message_text}
+    }
+    
+    try:
+        response = requests.post(url, headers=headers, json=data)
+        print(f"📤 Sent: {message_text[:50]}...")
+        return response.json()
+    except Exception as e:
+        print(f"❌ Meta API Error: {e}")
+        return {"error": str(e)}
+
+def send_whatsapp_buttons(to_number, message_text, buttons):
+    """
+    Send WhatsApp message with buttons
+    Buttons send simple text commands that webhooks.py understands
+    """
+    url = f"https://graph.facebook.com/v18.0/{META_PHONE_NUMBER_ID}/messages"
+    
+    headers = {
+        'Authorization': f'Bearer {META_ACCESS_TOKEN}',
+        'Content-Type': 'application/json'
+    }
+    
+    # Format buttons for WhatsApp API
+    button_objects = []
+    for i, button_text in enumerate(buttons[:3]):
+        button_objects.append({
+            "type": "reply",
+            "reply": {
+                "id": f"btn_{i}",
+                "title": button_text[:20]
+            }
+        })
+    
+    data = {
+        "messaging_product": "whatsapp",
+        "to": to_number,
+        "type": "interactive",
+        "interactive": {
+            "type": "button",
+            "body": {"text": message_text[:1024]},
+            "action": {"buttons": button_objects}
+        }
+    }
+    
+    try:
+        response = requests.post(url, headers=headers, json=data)
+        print(f"📤 Buttons sent: {buttons}")
+        return response.json()
+    except Exception as e:
+        print(f"❌ Buttons Error: {e}")
+        # Fallback to text
+        return send_whatsapp_message(to_number, message_text)
+
+def should_show_buttons(bot_reply):
+    """
+    Determine if we should show buttons for this response
+    Based on the bot's reply text from webhooks.py
+    """
+    if not bot_reply:
+        return False
+    
+    bot_reply_lower = bot_reply.lower()
+    
+    # Show buttons for these scenarios
+    button_triggers = [
+        "welcome",  # Welcome messages
+        "your cart",  # Cart summary
+        "send 'menu'",  # Empty cart prompts
+        "manage cart",  # After adding items
+        "how can i help",  # Welcome buttons
+        "choose an action",  # Cart management
+        "how would you like",  # Delivery/pickup choice
+    ]
+    
+    return any(trigger in bot_reply_lower for trigger in button_triggers)
+
+def get_buttons_for_context(bot_reply):
+    """
+    Return appropriate buttons based on bot's response context
+    """
+    bot_reply_lower = bot_reply.lower()
+    
+    # Welcome/Start context
+    if any(phrase in bot_reply_lower for phrase in ['welcome', 'how can i help', 'hello! welcome']):
+        return ["📋 Menu", "📦 Order Status"]
+    
+    # Cart context - after adding items
+    if any(phrase in bot_reply_lower for phrase in ['added to cart', 'your cart', 'manage cart']):
+        return ["➕ Add More", "🗑️ Clear", "✅ Done"]
+    
+    # Empty cart context
+    if any(phrase in bot_reply_lower for phrase in ['cart is empty', 'send \'menu\'', 'nothing to remove']):
+        return ["📋 Menu"]
+    
+    # Delivery method choice
+    if "how would you like to receive" in bot_reply_lower or "delivery or pickup" in bot_reply_lower:
+        return ["🚚 Delivery", "🏪 Pickup"]
+    
+    # Order confirmation context
+    if "order summary" in bot_reply_lower and "reply 'confirm'" in bot_reply_lower:
+        return ["✅ Confirm", "❌ Cancel"]
+    
+    # Clear cart confirmation
+    if "are you sure" in bot_reply_lower and "clear" in bot_reply_lower:
+        return ["✅ Yes, Clear", "❌ No, Keep"]
+    
+    return None
+
+@csrf_exempt
+def meta_webhook(request):
+    """
+    Simplified Meta webhook that:
+    1. Converts button taps to simple text commands
+    2. Routes ALL messages through webhooks.py via message_router
+    3. Shows buttons based on bot's response (not pre-determining)
+    4. NEVER processes items/addresses directly
+    """
+    if request.method == 'GET':
+        hub_challenge = request.GET.get('hub.challenge')
+        hub_verify_token = request.GET.get('hub.verify_token')
+        
+        if hub_verify_token == 'foodbot_verify_123':
+            return HttpResponse(hub_challenge, status=200)
+        return HttpResponse('Error', status=403)
+    
+    elif request.method == 'POST':
+        try:
+            data = json.loads(request.body)
+            
+            # Get message details
+            changes = data['entry'][0]['changes'][0]['value']
+            
+            if 'messages' in changes:
+                message = changes['messages'][0]
+                sender_number = message['from']
+                
+                # ====== BUTTON TAP ======
+                if message.get('type') == 'interactive':
+                    button_reply = message.get('interactive', {}).get('button_reply', {})
+                    button_text = button_reply.get('title', '')
+                    
+                    print(f"🟢 Button: {sender_number} tapped '{button_text}'")
+
+                        # ====== SPECIAL HANDLER FOR "ORDER STATUS" WITH NO ORDERS ======
+                    if button_text == "📦 Order Status":
+                        # First check if user has orders
+                        from .utils import get_or_create_customer
+                        from core.models import Order
+                        
+                        customer = get_or_create_customer(sender_number)
+                        latest_order = Order.objects.filter(customer=customer).order_by('-created_at').first()
+                        
+                        if not latest_order:
+                            # No orders - show message with buttons (DON'T route through webhooks.py)
+                            result = send_whatsapp_buttons(
+                                sender_number,
+                                "📭 You don't have an active order in progress.\n\nClick below to order:",
+                                ["📋 Menu"]
+                            )
+                            return HttpResponse('OK', status=200)
+                        # If user has orders, continue with normal flow below
+                    
+                    # Map button text to simple commands that webhooks.py understands
+                    button_to_command = {
+                        # Welcome/Start buttons
+                        "📋 Menu": "menu",
+                        "📦 Order Status": "status",
+                        
+                        # Cart management buttons
+                        "➕ Add More": "menu",
+                        "🗑️ Clear": "clear",
+                        "✅ Done": "done",
+                        
+                        # Delivery method buttons
+                        "🚚 Delivery": "delivery",
+                        "🏪 Pickup": "pickup",
+                        
+                        # Confirmation buttons
+                        "✅ Confirm": "confirm",
+                        "❌ Cancel": "cancel",
+                        
+                        # Clear confirmation buttons
+                        "✅ Yes, Clear": "yes",
+                        "❌ No, Keep": "no",
+                    }
+                    
+                    # Get the command for this button
+                    command = button_to_command.get(button_text, button_text)
+                    
+                    # Always route through webhooks.py via message_router
+                    from .message_router import handle_meta_message
+                    bot_reply = handle_meta_message(sender_number, command)
+                    
+                    # Check if we should show buttons for this response
+                    buttons = get_buttons_for_context(bot_reply)
+                    
+                    if buttons:
+                        # Send response with appropriate buttons
+                        result = send_whatsapp_buttons(sender_number, bot_reply, buttons)
+                    else:
+                        # Send plain text response
+                        result = send_whatsapp_message(sender_number, bot_reply)
+                
+                # ====== TEXT MESSAGE ======
+                else:
+                    message_text = message.get('text', {}).get('body', '').strip()
+                    
+                    print(f"📱 Text: {sender_number} said '{message_text}'")
+                    
+                    # Special welcome handling - send buttons for hi/hello
+                    if message_text.lower() in ['hi', 'hello', 'hey', 'start']:
+                        result = send_whatsapp_buttons(
+                            sender_number,
+                            "👋 Welcome to FoodBot! How can I help you today?",
+                            ["📋 Menu", "📦 Order Status"]
+                        )
+                    else:
+                        # Route ALL text messages through webhooks.py via message_router
+                        # This includes: addresses, item numbers, confirmations, everything!
+                        from .message_router import handle_meta_message
+                        bot_reply = handle_meta_message(sender_number, message_text)
+                        
+                        # Check if we should show buttons for this response
+                        buttons = get_buttons_for_context(bot_reply)
+                        
+                        if buttons:
+                            # Send response with appropriate buttons
+                            result = send_whatsapp_buttons(sender_number, bot_reply, buttons)
+                        else:
+                            # Send plain text response
+                            result = send_whatsapp_message(sender_number, bot_reply)
+            
+            elif 'statuses' in changes:
+                # Ignore delivery statuses
+                pass
+            
+            return HttpResponse('OK', status=200)
+            
+        except Exception as e:
+            print(f"❌ Meta Webhook Error: {e}")
+            import traceback
+            traceback.print_exc()
+            return HttpResponse('Error', status=500)
+
+
+
+            Also why does menu and order shows differently
+
+ From: whatsapp:+13128379159, Message: 'Menu'
+📤 WOULD REPLY:
+*PACK A - TODAY'S MENU* 🍽️
+
+1. Jollof rice - ₦1,500.00
+2. Fried Rice - ₦1,000.00
+3. ice cream - ₦2,500.00
+
+📝 Send item numbers (e.g., '1, 3' or just '1 3')
+──────────────────────────────────────────────────
+📤 Sent: *PACK A - TODAY'S MENU* 🍽️
+
+1. Jollof rice - ₦1,50...
+[28/Dec/2025 00:02:12] "POST /meta/webhook/ HTTP/1.1" 200 2
+[28/Dec/2025 00:02:13] "POST /meta/webhook/ HTTP/1.1" 200 2
+[28/Dec/2025 00:02:14] "POST /meta/webhook/ HTTP/1.1" 200 2
+[28/Dec/2025 00:02:14] "POST /meta/webhook/ HTTP/1.1" 200 2
+📱 Text: 13128379159 said 'Order'
+📱 From: whatsapp:+13128379159, Message: 'Order'
+📤 WOULD REPLY:
+*PACK A - TODAY'S MENU* 🍽️
+
+1. Jollof rice - ₦1,500.00
+2. Fried Rice - ₦1,000.00
+3. ice cream - ₦2,500.00
+
+📝 Send item numbers (e.g., '1, 3' or just '1 3')
+
+📝 Send item numbers to add (e.g., '2, 5, 7' or just '2 5 7'). Send 'done' when finished.
+
+Order command is meant to be a subtitute for menu
